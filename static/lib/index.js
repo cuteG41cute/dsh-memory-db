@@ -1754,19 +1754,64 @@ export const MemoryDbService = {
       }
       return total
     }
+    // 上下文窗口解析。
+    // 注意:agent.options 里的 provider/model 可能是**默认模型**,而会话通过
+    // model/selection 把实际请求路由到了另一个模型(model-selection 在
+    // agent/request 瀑布里覆盖路由)。只信 options 会把窗口算错:例如默认模型
+    // 1M、实际本地模型 256K 时,按 1M 的 15%/5% 注入就会一次塞进几十万 token,
+    // 直接把会话撑爆。这里同时收集三路候选并取**最小值**(宁小勿大):
+    //   1) 会话日志里最近一条 request/context 的 contextWindow(= 上次请求实际用的窗口)
+    //   2) 最近一条 model/selection 选中模型的 contextWindow
+    //   3) agent.options 路由的 contextWindow(兜底)
     async function resolveContextWindow(agent) {
+      const candidates = []
+      try {
+        const events = sessionEvents(agent && agent.session)
+        let lastCtx = null
+        let lastSel = null
+        for (let i = events.length - 1; i >= 0 && (!lastCtx || !lastSel); i--) {
+          const ev = events[i]
+          if (!ev || typeof ev !== 'object') continue
+          const d = ev.data || {}
+          if (!lastCtx && ev.type === 'request/context') {
+            const w = d.contextWindow
+            if (Number.isInteger(w) && w > 0) {
+              lastCtx = { window: w }
+              candidates.push({ window: w, source: 'session:request/context' })
+            }
+          }
+          if (!lastSel && ev.type === 'model/selection' && typeof d.provider === 'string' && typeof d.model === 'string') {
+            lastSel = { provider: d.provider, model: d.model }
+          }
+        }
+        if (lastSel && llm !== undefined) {
+          try {
+            const info = await llm.resolveModelInfo(lastSel.provider, lastSel.model)
+            const w = info && info.context && info.context.contextWindow
+            if (Number.isInteger(w) && w > 0) candidates.push({ window: w, source: 'session:model/selection=' + lastSel.provider + '/' + lastSel.model })
+          } catch (e) {
+            debugLog('resolve window(model/selection) failed: ' + (e && e.message))
+          }
+        }
+      } catch (e) {
+        debugLog('resolve window(session) failed: ' + (e && e.message))
+      }
       try {
         const options = agent && agent.options
         const provider = options && typeof options.provider === 'string' ? options.provider : undefined
         const model = options && typeof options.model === 'string' ? options.model : undefined
         if (llm !== undefined && provider && model) {
           const info = await llm.resolveModelInfo(provider, model)
-          if (info && info.context && typeof info.context.contextWindow === 'number' && info.context.contextWindow > 0) {
-            return { window: info.context.contextWindow, source: 'model:' + provider + '/' + model }
-          }
+          const w = info && info.context && info.context.contextWindow
+          if (Number.isInteger(w) && w > 0) candidates.push({ window: w, source: 'model:' + provider + '/' + model })
         }
       } catch (e) {
         debugLog('resolveContextWindow failed: ' + (e && e.message))
+      }
+      if (candidates.length > 0) {
+        let best = candidates[0]
+        for (const c of candidates) if (c.window < best.window) best = c
+        return { window: best.window, source: best.source + (candidates.length > 1 ? '|min' : '') }
       }
       return { window: DEFAULT_CONTEXT_WINDOW, source: 'default:' + DEFAULT_CONTEXT_WINDOW }
     }
@@ -3259,6 +3304,7 @@ export const MemoryDbService = {
         const budgetMode = verdict.task === 'single' ? 'single' : 'normal'
         let budgets0 = await computeBudgets(agent, budgetMode)
         budgets0 = await ensureRoom(agent, wpath, budgets0, payload.signal)
+        debugLog('inject budget: window=' + budgets0.window + '(' + budgets0.windowSource + ') used=' + budgets0.used + '(' + budgets0.usedSource + ') available=' + budgets0.available + ' injectCap=' + budgets0.injectCap)
         const inject = await buildInjection(agent, wpath, purposeOn ? verdict : Object.assign({}, verdict, { purpose: undefined }), query, payload.signal, budgets0)
         if (!inject || !inject.text) return decision
         const prevInj = lastInjectedText(agent)
