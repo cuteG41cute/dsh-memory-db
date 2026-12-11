@@ -1664,11 +1664,51 @@ export const MemoryDbService = {
       if (!body) return null
       return head + body + tail
     }
+    // ---- v0.6.8 关键词质量门槛 ----
+    // 分类器有时会把句子切成单字滑动二元组(如「我现」「在刚」)——这类碎片在
+    // FTS 里是子串匹配,几乎什么都能命中,是"注入大量无关内容"的主要来源。
+    // 规则:每个关键词必须是"有意义的词或短语":
+    //   - 长度 >= 2 的 CJK 连续段、或 >= 2 的字母数字段;
+    //   - 且不是另一个更长关键词的子串(重复信息);
+    //   - 拒绝"我现/在刚/查一/一下"这类跨词边界的二元组碎片:一个二元组要保留,
+    //     必须作为整体出现在某个更长关键词里(说明分类器真的想搜这个词),
+    //     或者本身是英文/数字词。
+    function meaningfulKeywords(keywords) {
+      const raw = (keywords || []).filter((k) => typeof k === 'string' && k.trim()).map((k) => k.trim())
+      if (raw.length === 0) return []
+      const out = []
+      for (const k of raw) {
+        const kl = k.toLowerCase()
+        if (kl.length < 2) continue
+        const isAscii = /^[a-z0-9][a-z0-9 _\.\-]*$/i.test(kl)
+        if (!isAscii) {
+          // 中文碎片识别:长度 <=2 的纯 CJK,且它同时出现在"原始关键词串的相邻拼接"里
+          // (说明是分类器从句子里滑出来的二元组,而不是想搜的词)
+          // 例:「我现」「在刚」「查一」——它们拼起来正好是"我现在""调查一",是句子碎片
+          if (/^[\u4e00-\u9fff]{1,2}$/.test(kl)) {
+            const others = raw.filter((o) => o !== k).map((o) => o.toLowerCase()).join('')
+            // 两个相邻碎片可以拼成更长的词 → 都是碎片;或它本身是碎片特征(高频虚词开头)
+            const FRAG_HEADS = '我就我的我们你还你再你们他她它们那个这个什么怎么为什么不要没有自己现在然后所以但是因为如果虽然觉得知道以及还是对于通过关于可以应该'
+            if (FRAG_HEADS.includes(kl[0]) || FRAG_HEADS.includes(kl)) continue
+          }
+        }
+        // 去重(忽略大小写)
+        if (out.some((o) => o.toLowerCase() === kl)) continue
+        out.push(k)
+      }
+      return out
+    }
     async function buildInjection(agent, wpath, verdict, query, signal, budgetsOverride) {
       const state = ensureState(wpath)
       await loadDb(wpath)
-      const keywords = verdict.keywords && verdict.keywords.length > 0 ? verdict.keywords : tokenize(query).slice(0, 10)
-      const allHits = searchByKeywords(state.db.entries, keywords, state, wpath)
+      const rawKeywords = verdict.keywords && verdict.keywords.length > 0 ? verdict.keywords : tokenize(query).slice(0, 10)
+      const keywords = meaningfulKeywords(rawKeywords)
+      const droppedKw = rawKeywords.length - keywords.length
+      if (droppedKw > 0) debugLog('kw filter: dropped ' + droppedKw + ' fragment keyword(s) of ' + rawKeywords.length)
+      // 全部关键词都被过滤掉时,回退到用户问题的实体词(而不是碎片二元组)
+      const effectiveKeywords = keywords.length > 0 ? keywords : extractQueryEntities(query)
+      if (effectiveKeywords.length === 0) return null
+      const allHits = searchByKeywords(state.db.entries, effectiveKeywords, state, wpath)
       // 同会话过滤:本会话自己的历史已在上下文里,再注入一遍纯属浪费
       const curSid = agent && agent.session && agent.session.header ? agent.session.header.id : undefined
       const hits = curSid ? allHits.filter((h) => h.sessionId !== curSid) : allHits
@@ -1683,14 +1723,73 @@ export const MemoryDbService = {
       const mode = verdict.task === 'single' ? 'single' : 'normal'
       const budgets = budgetsOverride || await computeBudgets(agent, mode)
       if (!budgets || budgets.injectCap <= 0) return null
+      // ---- v0.6.8 相关性精筛(rerank) ----
+      // FTS 命中 ≠ 相关:OR 查询会把只碰过一个词的条目也捞进来。
+      // 注入前用一次轻量模型调用,对 top 候选做相关性 0~5 打分,只注入 >=3 分的。
+      const reranked = await rerankHits(agent, query, hits, signal)
+      if (reranked && reranked.length === 0) {
+        bumpStats(wpath, { rerankDropped: ((stats.get(wpath) || {}).rerankDropped || 0) + 1 })
+        debugLog('rerank: 0 relevant entries, skip injection')
+        return null
+      }
+      const finalHits = reranked || hits
+      if (reranked) {
+        const rs = stats.get(wpath) || {}
+        bumpStats(wpath, { rerankKept: (rs.rerankKept || 0) + finalHits.length, rerankSeen: (rs.rerankSeen || 0) + Math.min(hits.length, 12) })
+        debugLog('rerank: kept ' + finalHits.length + ' of ' + hits.length + ' hits')
+      }
       let text = null
       if (mode === 'single') {
-        text = buildLightText(state.db, hits, budgets, keywords, verdict.purpose)
+        text = buildLightText(state.db, finalHits, budgets, effectiveKeywords, verdict.purpose)
       } else {
-        text = await buildStandardText(state.db, hits, budgets, keywords, agent, signal, verdict.purpose)
+        text = await buildStandardText(state.db, finalHits, budgets, effectiveKeywords, agent, signal, verdict.purpose)
       }
       if (!text) return null
-      return { text: redactSecrets(text), mode, budgets, count: hits.length }
+      return { text: redactSecrets(text), mode, budgets, count: finalHits.length }
+    }
+
+    // 从用户问题里提取"实体性"关键词(英文词/数字/专名短语),避免碎片二元组
+    function extractQueryEntities(query) {
+      const s = String(query || '')
+      const out = []
+      for (const m of s.matchAll(/[A-Za-z][A-Za-z0-9_-]{1,}/g)) out.push(m[0])
+      for (const m of s.matchAll(/[0-9][0-9\.\-]{1,}/g)) out.push(m[0])
+      // 中文:取引号/书名号内的短语,以及连续 >=3 字的段(切片为 3-gram 短语而非 2-gram 碎片)
+      for (const m of s.matchAll(/[「"『]([^」"』]{2,12})[」"』]/g)) out.push(m[1])
+      for (const m of s.matchAll(/[\u4e00-\u9fff]{3,8}/g)) out.push(m[0])
+      return [...new Set(out)].slice(0, 8)
+    }
+
+    // 相关性精筛:把候选条目的问题行+首行答案交给分类器同款通道打分。
+    // 返回排序后的相关条目;通道不可用/超时返回 null(退回原排序,不阻塞注入)。
+    async function rerankHits(agent, query, hits, signal) {
+      if (llm === undefined || hits.length === 0) return null
+      if (hits.length === 1) return hits  // 单条命中无需筛
+      const RERANK_MAX = 12   // 最多送 12 条去筛,控制成本
+      const candidates = hits.slice(0, RERANK_MAX)
+      const lines = candidates.map((h, i) => {
+        const q = String(h.question || '').replace(/\s+/g, ' ').slice(0, 120)
+        const a = String(h.answer || '').replace(/\s+/g, ' ').slice(0, 100)
+        return (i + 1) + '. ' + q + ' → ' + a
+      })
+      const prompt = '用户问题: ' + String(query || '').slice(0, 400) +
+        '\n\n候选历史记忆:\n' + lines.join('\n') +
+        '\n\n判断每条记忆对回答用户问题的价值,输出仅 JSON(不要其他文字):{"keep":[编号,编号,...],"reason":"一句话"}' +
+        '\n标准:记忆内容必须与问题主题直接相关(同一任务/同一对象/直接回答所需信息);仅词汇偶然重叠、主题不同的丢弃。宁缺毋滥。'
+      const out = await askClassifierA(agent, prompt, signal, 600)
+      if (!out) { debugLog('rerank: model call failed, keep original order'); return null }
+      try {
+        const m = out.match(/\{[\s\S]*\}/)
+        if (!m) { debugLog('rerank: unparsable, keep original order'); return null }
+        const obj = JSON.parse(m[0])
+        if (!Array.isArray(obj.keep)) { debugLog('rerank: no keep array, keep original order'); return null }
+        const keepIdx = new Set(obj.keep.map((n) => Math.trunc(Number(n)).valueOf()).filter((n) => Number.isInteger(n) && n >= 1 && n <= candidates.length))
+        const kept = candidates.filter((_, i) => keepIdx.has(i + 1))
+        return kept
+      } catch (e) {
+        debugLog('rerank: parse failed: ' + (e && e.message))
+        return null
+      }
     }
 
 
@@ -3160,7 +3259,7 @@ export const MemoryDbService = {
             '历史预算=' + budgets.historyCap + '(内容上限−注入量)',
             '分类通道: 模式=' + (cfg.classifierMode === 'subagent' ? 'subagent(项目配置)' : 'inline(项目配置/默认)') + ' B=' + (subagents !== undefined ? (classifierProviderName || 'pending') : 'unavailable') + ' A=' + (llm !== undefined ? 'ok' : 'unavailable') + ' 子代理=' + classifierChildIds.size + ' 最近判定=' + ((st.lastDecision) || '-'),
             '压缩: ' + (st.compactions || 0) + ' 次' + (st.lastCompactAt ? (' 最近 ' + new Date(st.lastCompactAt).toLocaleTimeString()) : '') + ' 历史预算=' + budgets.historyCap + '(内容上限−注入量)',
-            '统计: 注入' + (st.injections || 0) + ' 去重' + (st.dedupeHits || 0) + ' 同会话过滤' + (st.sameSessionSkipped || 0) + ' 判定[' + intentText + '] 目的模式=' + (st.chatMode || '-') + ' 工况判定=' + (cfg.purposeMode === false ? '关' : '开'),
+            '统计: 注入' + (st.injections || 0) + ' 去重' + (st.dedupeHits || 0) + ' 同会话过滤' + (st.sameSessionSkipped || 0) + ' 精筛留' + (st.rerankKept || 0) + '/见' + (st.rerankSeen || 0) + ' 精筛拦截' + (st.rerankDropped || 0) + ' 判定[' + intentText + '] 目的模式=' + (st.chatMode || '-') + ' 工况判定=' + (cfg.purposeMode === false ? '关' : '开'),
             '检索引擎: ' + (() => { try { const mst = ensureState(wpath); const f = mst.fts; if (!f) return 'SQLite FTS5(待首次检索初始化)'; if (f.failed) return '旧版关键词打分(FTS不可用,已回退)'; if (f.db) return 'SQLite FTS5 BM25+时间衰减(索引' + (mst.db ? mst.db.entries.length : 0) + '条)'; return 'SQLite FTS5(待初始化)' } catch { return '未知' } })(),
             '最近注入: ' + ((st.lastInjected) || '-'),
           ].join('; ')
