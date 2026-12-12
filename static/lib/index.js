@@ -2462,12 +2462,39 @@ export const MemoryDbService = {
         last = cur
       }
     }
+    // 会话实际使用的模型路由:模型切换只发生在 agent/request 瀑布(model-selection
+    // 在那里覆盖),agent.options 始终是初始默认模型。分类器/rerank/摘要应跟随
+    // 会话实际模型:优先最近一条 model/selection;再退 request/header(上一次
+    // 请求实际路由);最后才用 agent.options。
+    function sessionRoute(agent) {
+      const fallback = () => {
+        const options = agent && agent.options
+        const p = options && typeof options.provider === 'string' ? options.provider : undefined
+        const m = options && typeof options.model === 'string' ? options.model : undefined
+        return p && m ? { provider: p, model: m, source: 'options' } : null
+      }
+      try {
+        const events = sessionEvents(agent && agent.session)
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i]
+          if (!ev || typeof ev !== 'object') continue
+          const d = ev.data || {}
+          if (ev.type === 'model/selection' && typeof d.provider === 'string' && typeof d.model === 'string') {
+            return { provider: d.provider, model: d.model, source: 'selection' }
+          }
+          if (ev.type === 'request/header' && d.config && typeof d.config.provider === 'string' && typeof d.config.model === 'string') {
+            return { provider: d.config.provider, model: d.config.model, source: 'header' }
+          }
+        }
+      } catch (e) { /* fall through */ }
+      return fallback()
+    }
     async function askClassifierA(agent, text, signal, maxTokens, systemText) {
       if (llm === undefined) return null
-      const options = agent && agent.options
-      const provider = options && typeof options.provider === 'string' ? options.provider : undefined
-      const model = options && typeof options.model === 'string' ? options.model : undefined
-      if (!provider || !model) return null
+      const route = sessionRoute(agent)
+      if (!route) return null
+      const provider = route.provider
+      const model = route.model
       const messages = systemText
         ? [
             { role: 'system', content: [{ type: 'text', text: systemText }] },
@@ -2503,9 +2530,10 @@ export const MemoryDbService = {
         return { text: out.trim(), kinds, finishReason, usage }
       })()
       // 第一次:关闭思考(reasoningEffort=off)以降本
+      debugLog('classifier A route: ' + provider + '/' + model + ' (' + route.source + ')')
       const first = await withTimeout(streamOnce({ reasoningEffort: 'off' }), CLASSIFY_TIMEOUT_MS)
       if (first && first.text) return first.text
-      if (first) debugLog('classifier A empty(off): kinds=' + JSON.stringify(first.kinds) + ' finish=' + first.finishReason + ' usage=' + JSON.stringify(first.usage))
+      if (first) debugLog('classifier A empty(off): route=' + provider + '/' + model + ' kinds=' + JSON.stringify(first.kinds) + ' finish=' + first.finishReason + ' usage=' + JSON.stringify(first.usage))
       // 第二次:不带 reasoningEffort 重试 —— 部分适配器不接受 'off',会立即空结束
       const second = await withTimeout(streamOnce({}), CLASSIFY_TIMEOUT_MS)
       if (second && second.text) {
