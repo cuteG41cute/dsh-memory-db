@@ -657,6 +657,9 @@ export const MemoryDbService = {
     // 已弃用的分类器 id（不可用或被污染）——不再复用，强制新建
     const classifierBlacklist = new Set()
     const classifierChildIds = new Set()
+    // v0.6.12: 新 API startActivation 返回的句柄（childId → activation），
+    // 用于按 child 精确释放（dispose 只释放该子代理，不动树内其他成员）
+    const classifierActivations = new Map()
     const compactState = new Map()
     let classifierProviderName = null
 
@@ -776,8 +779,84 @@ export const MemoryDbService = {
     function writePolicy(wpath) {
       return { mode: 'workspace-write', workspaceRoot: wpath }
     }
+    // ---- v0.6.12 凭据脱敏(扩展) ----
+    // 动机:贴进对话的凭据(表格形式的密码/密钥/token 等)此前只有 v0.6.4 的"已知前缀"规则,
+    // 会经分类器输入、verdicts.json 的 input/raw、debug.log 泄漏给模型与磁盘。现分三层:
+    // R1 已知前缀 token(github_pat_/gh?_/sk-/AKIA/xox*)——保留
+    // R2 带标签键值:标签(password/passwd/pwd/secret/token/api[_-]?key/access[_-]?key/
+    //    secret[_-]?key/access[_-]?token/private[_-]?key/client[_-]?secret/credential/
+    //    密钥/密码/令牌/口令/凭据/凭证)+ 分隔符(: = 全角冒号)+ 值;支持 JSON 引号形式
+    //    ("password": "…")与 Markdown 表格单元格(| 密码 | … |);另覆盖 Authorization: Bearer <token>。
+    //    值本身已是占位符(**、xxxx、[已脱敏]、null、--- 等)时不重复处理;
+    //    表格值须为"类密钥"ASCII 形态(≥4 字符且含字母)才脱敏——中文内容/分隔符/纯数字(会计表格)不动。
+    // R3 高熵独立串——判定条件(须同时满足):
+    //    a) [A-Za-z0-9_-] 连续段且长度 ≥24;b) 同时含字母与数字;
+    //    c) 香农熵 ≥4.0 bits/char,且满足其一:含大小写混合(随机 token 的典型特征),
+    //       或全小写但熵 ≥4.5(实测:会话 ID/文件名/路径/slug 等全小写段熵 ≤4.42,
+    //       而随机 token 即便全小写通常 ≥4.6——以此区分会话 ID 误伤与真 token);
+    //    d) 排除长度 32/40/64 的纯十六进制(MD5/SHA-1/SHA-256 ID)与规范 UUID(8-4-4-4-12);
+    //    e) 排除紧邻其前为 /:@.(URL 路径/邮箱/文件名上下文)及紧邻其后为 . 或 /(防文件名/路径误伤);
+    //    f) 排除紧随 ssh-ed25519/ssh-rsa/ssh-ecdsa/ssh-dss 之后的 base64 段(SSH 公钥不是凭据)。
+    // 已知局限:含 +/= 的 base64 串会在这些字符处断开,不足 24 位的段不处理;
+    // 无标签、无熵结构的裸短密钥(如单独的 'hunter2')规则无法识别——此类值应入库前人工清理。
+    const SECRET_LABELS = 'password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|accesskey|secret[_-]?key|access[_-]?token|private[_-]?key|client[_-]?secret|credential|密钥|密码|令牌|口令|凭据|凭证'
+    const REDACT_MARK = '[REDACTED]'
+    const PLACEHOLDER_VALUE = /^\s*(?:\*{2,}|x{3,}|X{3,}|…|\.{2,}|[-:]{2,}|[【\[（(][^\]）)】]*[】\]）)]|REDACTED|已脱敏|已隐藏|已省略|省略|none|null|undefined|true|false|无|未知|待填)\s*$/i
+    const LABELED_KV_RE = new RegExp('(?<![A-Za-z0-9_])(["\'`]?\\s*(?:' + SECRET_LABELS + ')["\'`]?\\s*[:：=]\\s*["\'`]?)([A-Za-z0-9_\\-.+/=@#%]{4,})', 'gi')
+    const LABELED_TABLE_RE = new RegExp('(\\|\\s*(?:' + SECRET_LABELS + ')\\s*\\|\\s*)([^|]{2,}?)(\\s*\\|)', 'gi')
+    const BEARER_RE = /((?:authorization|授权)\s*["']?\s*[:：]\s*["']?(?:bearer\s+)?)([A-Za-z0-9._~+\/=-]{16,})/gi
+    const SECRET_PATTERNS = [
+      /github_pat_[A-Za-z0-9_]{20,}/g,
+      /\bgh[pousr]_[A-Za-z0-9]{30,}\b/g,
+      /\bsk-[A-Za-z0-9_-]{20,}\b/g,
+      /\bAKIA[0-9A-Z]{16}\b/g,
+      /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
+    ]
+    const HIGH_ENTROPY_RE = /(?<![A-Za-z0-9_.\/:@-])[A-Za-z0-9_-]{24,}(?![./])/g
+    function shannonEntropy(s) {
+      const freq = new Map()
+      for (const ch of s) freq.set(ch, (freq.get(ch) || 0) + 1)
+      let h = 0
+      for (const c of freq.values()) { const p = c / s.length; h -= p * Math.log2(p) }
+      return h
+    }
+    function redactHighEntropy(v) {
+      return v.replace(HIGH_ENTROPY_RE, (run, offset, str) => {
+        if (!/[A-Za-z]/.test(run) || !/[0-9]/.test(run)) return run
+        if (/^[0-9a-fA-F]+$/.test(run) && (run.length === 32 || run.length === 40 || run.length === 64)) return run
+        if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(run)) return run
+        // SSH 公钥的 base64 段不是凭据(公钥本就要分发)——排除,避免误伤
+        const before = typeof str === 'string' && typeof offset === 'number' ? str.slice(Math.max(0, offset - 16), offset) : ''
+        if (/ssh-(?:ed25519|rsa|ecdsa|dss)\s+$/.test(before)) return run
+        const ent = shannonEntropy(run)
+        if (ent < 4.0) return run
+        // 全小写段(会话 ID/文件名/slug 的典型形态)只在熵很高时才处理;混合大小写按随机 token 处理
+        const hasMixCase = /[a-z]/.test(run) && /[A-Z]/.test(run)
+        if (!hasMixCase && ent < 4.5) return run
+        return REDACT_MARK
+      })
+    }
+    function redactSecrets(v) {
+      if (typeof v !== 'string' || v.length === 0) return v
+      let out = v
+      for (const re of SECRET_PATTERNS) out = out.replace(re, REDACT_MARK)
+      out = out.replace(LABELED_KV_RE, (m, head, val) => (PLACEHOLDER_VALUE.test(val) ? m : head + REDACT_MARK))
+      // v0.6.12 误伤控制:表格值须为"类密钥"ASCII 形态(≥4 字符且含字母)才脱敏——
+      // 中文内容、表格分隔符(---)、纯数字(会计/造价表格常见)一律不动
+      out = out.replace(LABELED_TABLE_RE, (m, head, val, tail) => {
+        const v = val.trim()
+        if (PLACEHOLDER_VALUE.test(v)) return m
+        if (!/^[A-Za-z0-9_\-./=@#%+&]{4,}$/.test(v) || !/[A-Za-z]/.test(v)) return m
+        return head + REDACT_MARK + tail
+      })
+      out = out.replace(BEARER_RE, (m, head, val) => (PLACEHOLDER_VALUE.test(val) ? m : head + REDACT_MARK))
+      out = redactHighEntropy(out)
+      return out
+    }
     function debugLog(line) {
       try {
+        // v0.6.12:日志行(控制台与 debug.log 同源)统一脱敏
+        line = redactSecrets(String(line))
         console.log('[memory-db] ' + line)
         if (!fs || !debugRoot) return
         const prev = debugChains.get('debug') ?? Promise.resolve()
@@ -810,21 +889,6 @@ export const MemoryDbService = {
         if (b && b.type === 'text' && typeof b.text === 'string' && b.text) parts.push(b.text)
       }
       return parts.join('\n').trim()
-    }
-    // 密钥脱敏:贴进对话的 token 一旦入库,后续注入/分类会把它再发给模型。
-    // 入库、注入、三个落盘点都过一遍。
-    const SECRET_PATTERNS = [
-      /github_pat_[A-Za-z0-9_]{20,}/g,
-      /\bgh[pousr]_[A-Za-z0-9]{30,}\b/g,
-      /\bsk-[A-Za-z0-9_-]{20,}\b/g,
-      /\bAKIA[0-9A-Z]{16}\b/g,
-      /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
-    ]
-    function redactSecrets(v) {
-      if (typeof v !== 'string' || v.length === 0) return v
-      let out = v
-      for (const re of SECRET_PATTERNS) out = out.replace(re, '[REDACTED]')
-      return out
     }
     function iso(ms) {
       try {
@@ -1801,7 +1865,8 @@ export const MemoryDbService = {
         '\n\n候选历史记忆:\n' + lines.join('\n') +
         '\n\n判断每条记忆对回答用户问题的价值,输出仅 JSON(不要其他文字):{"keep":[编号,编号,...],"reason":"一句话"}' +
         '\n标准:记忆内容必须与问题主题直接相关(同一任务/同一对象/直接回答所需信息);仅词汇偶然重叠、主题不同的丢弃。宁缺毋滥。'
-      const out = await askClassifierA(agent, prompt, signal, 600)
+      // v0.6.12:精筛模型输入同样先脱敏(历史条目可能早于脱敏规则扩展而入库)
+      const out = await askClassifierA(agent, redactSecrets(prompt), signal, 600)
       if (!out) { debugLog('rerank: model call failed, keep original order'); return null }
       try {
         const m = out.match(/\{[\s\S]*\}/)
@@ -2242,12 +2307,62 @@ export const MemoryDbService = {
         Promise.resolve(promise).then((v) => { t(); done(v) }, () => { t(); done(null) })
       })
     }
+    // ── v0.6.12: B 通道(常驻子代理分类器)的 runtime API 探测 ─────────────────────
+    // 旧 DSH:  startContinuable + listChildren + followup + drainContinuableChildren
+    // 新 DSH:  startActivation(continuable provider,默认名 spawn/fork) + listDescendants
+    //          + sendMessage(askClassifierB 已优先使用) + activation.dispose()(按 child 精确释放)
+    // 哪个存在用哪个(先 legacy 后新 API);都不存在时干净停用 B 通道:
+    // 不再调用不存在的方法、日志只提示一次、status 显示 B=unavailable、分类失败直接走兜底。
+    function subagentApiMode() {
+      if (subagents === undefined || subagents === null) return 'none'
+      if (typeof subagents.startContinuable === 'function') return 'legacy'
+      if (typeof subagents.startActivation === 'function') return 'activation'
+      return 'none'
+    }
+    let bChannelNoticeDone = false
+    function noteBChannelUnavailable() {
+      if (bChannelNoticeDone) return
+      bChannelNoticeDone = true
+      debugLog('B 通道在当前 DSH 版本不可用（subagents 服务缺失，或 startContinuable/startActivation 均不存在），已停用；分类器失败将直接走兜底')
+    }
+    // 释放一个分类器子代理(滚动截断/污染弃用/重复清理/停用清理共用):
+    // 新 API: activation 句柄精确 dispose;旧 API: drainContinuableChildren(parentAgent, [childId]);
+    // 都没有时: 仅 interrupt 停止悬空回合,驻留回收交由 runtime(best effort)。
+    async function releaseClassifierChild(agent, childId, parentSessionId) {
+      classifierChildIds.delete(childId)
+      const activation = classifierActivations.get(childId)
+      if (activation !== undefined) {
+        classifierActivations.delete(childId)
+        try {
+          if (typeof activation.dispose === 'function') await activation.dispose()
+        } catch (e) {
+          debugLog('classifier activation dispose failed for ' + childId + ': ' + (e && e.message))
+        }
+        return
+      }
+      if (subagents !== undefined && subagents !== null && agent && typeof subagents.drainContinuableChildren === 'function') {
+        try { await subagents.drainContinuableChildren(agent, [childId]) } catch (e) { /* noop */ }
+        return
+      }
+      try {
+        if (subagents !== undefined && subagents !== null && typeof subagents.interrupt === 'function') {
+          subagents.interrupt(childId, { kind: 'user', parentSessionId })
+        }
+      } catch (e) { /* noop */ }
+    }
     // 从持久层查找已存在的分类器子代理(跨插件重启/版本更新仍有效)
     // listChildren 按 createdAt 排序 → 最后一个即"最近建立"的一个
     async function findExistingClassifierChild(parentSessionId, signal) {
       try {
-        if (subagents === undefined || typeof subagents.listChildren !== 'function') return null
-        const list = await subagents.listChildren(parentSessionId, signal)
+        if (subagents === undefined) return null
+        let list = []
+        if (typeof subagents.listChildren === 'function') {
+          list = await subagents.listChildren(parentSessionId, signal)
+        } else if (typeof subagents.listDescendants === 'function') {
+          list = await subagents.listDescendants(parentSessionId, signal)
+        } else {
+          return null
+        }
         const matches = []
         for (const e of Array.isArray(list) ? list : []) {
           if (!e || e.kind !== 'child') continue
@@ -2264,14 +2379,15 @@ export const MemoryDbService = {
           count: matches.length,
         }
       } catch (e) {
-        debugLog('classifier listChildren failed: ' + (e && e.message))
+        debugLog('classifier list children failed: ' + (e && e.message))
         return null
       }
     }
     // 记忆库关闭时清除该项目的全部分类器子代理
     async function cleanupClassifiersForProject(wpath) {
       try {
-        if (subagents === undefined || typeof subagents.listChildren !== 'function') return 0
+        if (subagents === undefined) return 0
+        if (typeof subagents.listChildren !== 'function' && typeof subagents.listDescendants !== 'function') return 0
         const ws = workspaces.find((w) => w.path === wpath)
         const sessionIds = new Set(ws ? ws.sessionIds : [])
         if (agents !== undefined && typeof agents.list === 'function') {
@@ -2283,24 +2399,21 @@ export const MemoryDbService = {
         let released = 0
         for (const sid of sessionIds) {
           let list = []
-          try { list = await subagents.listChildren(sid) } catch (e) { continue }
+          try {
+            list = typeof subagents.listChildren === 'function'
+              ? await subagents.listChildren(sid)
+              : await subagents.listDescendants(sid)
+          } catch (e) { continue }
           const ids = []
           for (const e of Array.isArray(list) ? list : []) {
             if (e && e.kind === 'child' && e.mode === 'continuable' && e.label === CLASSIFIER_LABEL) ids.push(e.id)
           }
           if (ids.length === 0) continue
-          for (const id of ids) {
-            try { subagents.interrupt(id, { kind: 'user', parentSessionId: sid }) } catch (e) { /* noop */ }
-          }
           const parentAgent = agents !== undefined && typeof agents.get === 'function' ? agents.get(sid) : undefined
-          if (parentAgent && typeof subagents.drainContinuableChildren === 'function') {
-            try {
-              await subagents.drainContinuableChildren(parentAgent, ids)
-              released += ids.length
-            } catch (e) {
-              debugLog('classifier drain failed for ' + sid + ': ' + (e && e.message))
-            }
+          for (const id of ids) {
+            await releaseClassifierChild(parentAgent, id, sid)
           }
+          released += ids.length
           classifierBySession.delete(sid)
           for (const id of ids) classifierChildIds.delete(id)
         }
@@ -2347,12 +2460,8 @@ export const MemoryDbService = {
       if (!rec || !rec.childId) return
       const childId = rec.childId
       classifierBlacklist.add(childId)
-      classifierChildIds.delete(childId)
       classifierBySession.delete(sid)
-      try { if (typeof subagents.interrupt === 'function') subagents.interrupt(childId, { kind: 'user', parentSessionId: sid }) } catch (e) { /* noop */ }
-      if (typeof subagents.drainContinuableChildren === 'function') {
-        try { await subagents.drainContinuableChildren(agent, [childId]) } catch (e) { /* noop */ }
-      }
+      await releaseClassifierChild(agent, childId, sid)
       debugLog('classifier released for rolling truncation: ' + childId)
     }
     async function ensureClassifierChild(agent, firstInput, signal) {
@@ -2371,45 +2480,63 @@ export const MemoryDbService = {
           debugLog('classifier tainted (tool use detected): ' + found.childId + ' ; dropping and recreating')
           classifierBlacklist.add(found.childId)
           classifierBySession.delete(sid)
-          classifierChildIds.delete(found.childId)
-          try { subagents.interrupt(found.childId, { kind: 'user', parentSessionId: sid }) } catch (e) { /* noop */ }
-          if (typeof subagents.drainContinuableChildren === 'function') {
-            try { await subagents.drainContinuableChildren(agent, [found.childId]) } catch (e) { /* noop */ }
-          }
+          await releaseClassifierChild(agent, found.childId, sid)
         } else {
           classifierBySession.set(sid, { childId: found.childId, lastCount: 0, verdicts: (existing && existing.verdicts) || 0 })
           classifierChildIds.add(found.childId)
           debugLog('classifier reuse: found ' + found.count + ' existing child(ren), keep latest ' + found.childId)
-          if (found.duplicates.length > 0 && typeof subagents.drainContinuableChildren === 'function') {
-            try {
-              await subagents.drainContinuableChildren(agent, found.duplicates)
-              debugLog('classifier cleanup: released ' + found.duplicates.length + ' duplicate child(ren)')
-            } catch (e) {
-              debugLog('classifier duplicate cleanup failed: ' + (e && e.message))
-            }
+          if (found.duplicates.length > 0) {
+            for (const dupId of found.duplicates) await releaseClassifierChild(agent, dupId, sid)
+            debugLog('classifier cleanup: released ' + found.duplicates.length + ' duplicate child(ren)')
           }
           return { childId: found.childId, fresh: false }
         }
       }
       if (classifierProviderName === null) {
-        const names = typeof subagents.list === 'function' ? subagents.list() : []
-        classifierProviderName = names.length > 0 ? names[0] : 'default'
+        if (subagentApiMode() === 'legacy') {
+          const names = typeof subagents.list === 'function' ? subagents.list() : []
+          classifierProviderName = names.length > 0 ? names[0] : 'default'
+        } else {
+          // 新 runtime 没有 list():进程内 provider 的默认注册名是 spawn / fork,
+          // 两者都声明 continuable=true;取第一个存在且 continuable 的
+          const pick = ['spawn', 'fork'].find((n) => {
+            try {
+              const p = typeof subagents.getProvider === 'function' ? subagents.getProvider(n) : undefined
+              return p !== undefined && p !== null && p.continuable === true
+            } catch (e) { return false }
+          })
+          classifierProviderName = pick !== undefined ? pick : 'spawn'
+        }
         debugLog('classifier provider: ' + classifierProviderName)
       }
       try {
-        const start = await subagents.startContinuable({
-          provider: classifierProviderName,
-          label: CLASSIFIER_LABEL,
-          request: Object.assign({
-            prompt: [
-              { type: 'text', text: classifierSystemPrompt() + '\n\n（当前回合的判定输入已随本启动消息下发，请直接输出判定 JSON，不要输出任何其他内容）' },
-              { type: 'text', text: String(firstInput || '') },
-            ],
+        const promptBlocks = [
+          { type: 'text', text: classifierSystemPrompt() + '\n\n（当前回合的判定输入已随本启动消息下发，请直接输出判定 JSON，不要输出任何其他内容）' },
+          { type: 'text', text: String(firstInput || '') },
+        ]
+        let childId = null
+        if (subagentApiMode() === 'legacy') {
+          const start = await subagents.startContinuable({
+            provider: classifierProviderName,
+            label: CLASSIFIER_LABEL,
+            request: Object.assign({ prompt: promptBlocks, parent: agent }, classifierIsolationOptions()),
+            signal,
+          })
+          childId = start && start.childId
+        } else {
+          // 新 API:delivery='caller' —— 判定结果不投递给父模型(插件直接读子代理会话解析),
+          // 避免 runtime 通知唤醒父会话;prompt 也不附带结果投递指引,分类器只看到系统提示+判定输入。
+          const start = await subagents.startActivation({
+            provider: classifierProviderName,
+            label: CLASSIFIER_LABEL,
+            prompt: promptBlocks,
             parent: agent,
-          }, classifierIsolationOptions()),
-          signal,
-        })
-        const childId = start && start.childId
+            signal,
+            delivery: 'caller',
+          })
+          childId = start && start.childId
+          if (childId && start && typeof start.dispose === 'function') classifierActivations.set(childId, start)
+        }
         if (!childId) return null
         classifierBySession.set(sid, { childId, lastCount: 0, verdicts: 0 })
         classifierChildIds.add(childId)
@@ -2578,18 +2705,25 @@ export const MemoryDbService = {
       const isFirst = !hasPreviousUser(agent)
       const pending = pendingUserRounds(agent, query)
       const input = buildClassifierInput(query, recent, isFirst, pending)
+      // v0.6.12:凭据在发给分类器模型(A/B 通道同此输入)之前先脱敏;_input 也记录脱敏后版本,
+      // 使 verdicts.json 不再留明文。脱敏是确定性替换,不破坏输入前缀缓存的稳定性。
+      const safeInput = redactSecrets(input)
       if (pending.length > 0) debugLog('classifier input: merged ' + pending.length + ' unanswered user message(s)')
       const tryInline = async () => {
         if (llm === undefined) return null
         // A 通道必须携带分类器 system 提示,否则模型会把它当普通提问作答(而非输出判定 JSON)
-        const out = await askClassifierA(agent, input, signal, undefined, classifierSystemPrompt())
+        const out = await askClassifierA(agent, safeInput, signal, undefined, classifierSystemPrompt())
         const parsed = out ? parseClassifierOutput(out) : null
-        if (parsed) return Object.assign(parsed, { channel: 'inline', _input: input, _raw: out })
+        if (parsed) return Object.assign(parsed, { channel: 'inline', _input: safeInput, _raw: out })
         debugLog('classifier A unparsable, fallback')
         return null
       }
       const trySubagent = async () => {
-        if (subagents === undefined) return null
+        // v0.6.12:runtime 没有可用的子代理创建 API → 干净停用(一次性提示),直接走兜底
+        if (subagentApiMode() === 'none') {
+          noteBChannelUnavailable()
+          return null
+        }
         try {
           // 滚动截断:子代理会话会累积判定历史,到 150 次就重建(只留最近若干次 + 重申系统提示)
           const sid0 = agent && agent.session && agent.session.header ? agent.session.header.id : null
@@ -2601,11 +2735,11 @@ export const MemoryDbService = {
               debugLog('classifier recycled after ' + CLASSIFIER_ROLLING_LIMIT + ' verdicts (rolling truncation)')
             }
           }
-          const childRec = await ensureClassifierChild(agent, input, signal)
+          const childRec = await ensureClassifierChild(agent, safeInput, signal)
           if (childRec && childRec.childId) {
-            const out = await askClassifierB(agent, childRec.childId, input, signal, childRec.fresh === true)
+            const out = await askClassifierB(agent, childRec.childId, safeInput, signal, childRec.fresh === true)
             const parsed = out ? parseClassifierOutput(out) : null
-            if (parsed) return Object.assign(parsed, { channel: 'subagent', _input: input, _raw: out })
+            if (parsed) return Object.assign(parsed, { channel: 'subagent', _input: safeInput, _raw: out })
             debugLog('classifier B unparsable')
           }
         } catch (e) {
@@ -2628,7 +2762,8 @@ export const MemoryDbService = {
       }
       // v0.6.11:兜底关键词同样改用短语式提取,绝不再用滑动二元组
       // (面板「我看/看到/到新/新版/版本/本有」碎片的根因:分类器通道失败 → 走本分支)
-      return { intent: 'shift', task: 'normal', purpose: 'task', keywords: extractQueryEntities(query), channel: 'fallback', _input: input, _raw: null }
+      // v0.6.12:关键词从脱敏后的输入提取,避免凭据碎片进入检索词与 verdicts.json
+      return { intent: 'shift', task: 'normal', purpose: 'task', keywords: extractQueryEntities(safeInput), channel: 'fallback', _input: safeInput, _raw: null }
     }
 
     async function buildMemoryContext(agent, query, limit) {
@@ -2658,7 +2793,7 @@ export const MemoryDbService = {
       return {
         id: PLUGIN + '-' + agent.id + '-' + Date.now().toString(36) + '-' + (++msgCounter),
         role: 'user',
-        content: [{ type: 'text', text: lines.join('\n') }],
+        content: [{ type: 'text', text: redactSecrets(lines.join('\n')) }],
         source: { kind: PLUGIN_KIND, form: 'recall' },
       }
     }
@@ -3319,7 +3454,7 @@ export const MemoryDbService = {
             '标准注入上限=' + budgets.injectCap + '(20%∩可用)',
             '轻量注入上限=' + lightCap + '(5%∩可用)',
             '历史预算=' + budgets.historyCap + '(内容上限−注入量)',
-            '分类通道: 模式=' + (cfg.classifierMode === 'subagent' ? 'subagent(项目配置)' : 'inline(项目配置/默认)') + ' B=' + (subagents !== undefined ? (classifierProviderName || 'pending') : 'unavailable') + ' A=' + (llm !== undefined ? 'ok' : 'unavailable') + ' 子代理=' + classifierChildIds.size + ' 最近判定=' + ((st.lastDecision) || '-'),
+            '分类通道: 模式=' + (cfg.classifierMode === 'subagent' ? 'subagent(项目配置)' : 'inline(项目配置/默认)') + ' B=' + (subagentApiMode() === 'none' ? 'unavailable' : (classifierProviderName || 'pending')) + ' A=' + (llm !== undefined ? 'ok' : 'unavailable') + ' 子代理=' + classifierChildIds.size + ' 最近判定=' + ((st.lastDecision) || '-'),
             '压缩: ' + (st.compactions || 0) + ' 次' + (st.lastCompactAt ? (' 最近 ' + new Date(st.lastCompactAt).toLocaleTimeString()) : '') + ' 历史预算=' + budgets.historyCap + '(内容上限−注入量)',
             '统计: 注入' + (st.injections || 0) + ' 去重' + (st.dedupeHits || 0) + ' 同会话过滤' + (st.sameSessionSkipped || 0) + ' 精筛留' + (st.rerankKept || 0) + '/见' + (st.rerankSeen || 0) + ' 精筛拦截' + (st.rerankDropped || 0) + ' 判定[' + intentText + '] 目的模式=' + (st.chatMode || '-') + ' 工况判定=' + (cfg.purposeMode === false ? '关' : '开'),
             '检索引擎: ' + (() => { try { const mst = ensureState(wpath); const f = mst.fts; if (!f) return 'SQLite FTS5(待首次检索初始化)'; if (f.failed) return '旧版关键词打分(FTS不可用,已回退)'; if (f.db) return 'SQLite FTS5 BM25+时间衰减(索引' + (mst.db ? mst.db.entries.length : 0) + '条)'; return 'SQLite FTS5(待初始化)' } catch { return '未知' } })(),
