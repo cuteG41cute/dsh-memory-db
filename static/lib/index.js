@@ -1676,8 +1676,21 @@ export const MemoryDbService = {
     function meaningfulKeywords(keywords) {
       const raw = (keywords || []).filter((k) => typeof k === 'string' && k.trim()).map((k) => k.trim())
       if (raw.length === 0) return []
+      // v0.6.11: 滑动二元组链识别——相邻的两个二字中文关键词若首尾重叠一个字
+      // (我看→看到→到新→新版→版本…),就是暴力切句产生的碎片,整链丢弃。
+      // 这是 v0.6.8 注释里描述过、但当时没有实现的"相邻碎片拼接"判定。
+      const chainFrag = new Set()
+      for (let i = 0; i + 1 < raw.length; i++) {
+        const a = raw[i], b = raw[i + 1]
+        if (/^[\u4e00-\u9fff]{2}$/.test(a) && /^[\u4e00-\u9fff]{2}$/.test(b) && a.slice(1) === b.slice(0, 1)) {
+          chainFrag.add(i)
+          chainFrag.add(i + 1)
+        }
+      }
       const out = []
-      for (const k of raw) {
+      for (let i = 0; i < raw.length; i++) {
+        if (chainFrag.has(i)) continue
+        const k = raw[i]
         const kl = k.toLowerCase()
         if (kl.length < 2) continue
         const isAscii = /^[a-z0-9][a-z0-9 _\.\-]*$/i.test(kl)
@@ -1686,8 +1699,7 @@ export const MemoryDbService = {
           // (说明是分类器从句子里滑出来的二元组,而不是想搜的词)
           // 例:「我现」「在刚」「查一」——它们拼起来正好是"我现在""调查一",是句子碎片
           if (/^[\u4e00-\u9fff]{1,2}$/.test(kl)) {
-            const others = raw.filter((o) => o !== k).map((o) => o.toLowerCase()).join('')
-            // 两个相邻碎片可以拼成更长的词 → 都是碎片;或它本身是碎片特征(高频虚词开头)
+            // 高频虚词开头(或整词即虚词)→ 句子碎片
             const FRAG_HEADS = '我就我的我们你还你再你们他她它们那个这个什么怎么为什么不要没有自己现在然后所以但是因为如果虽然觉得知道以及还是对于通过关于可以应该'
             if (FRAG_HEADS.includes(kl[0]) || FRAG_HEADS.includes(kl)) continue
           }
@@ -1701,7 +1713,9 @@ export const MemoryDbService = {
     async function buildInjection(agent, wpath, verdict, query, signal, budgetsOverride) {
       const state = ensureState(wpath)
       await loadDb(wpath)
-      const rawKeywords = verdict.keywords && verdict.keywords.length > 0 ? verdict.keywords : tokenize(query).slice(0, 10)
+      // v0.6.11: 判定没带关键词时,兜底改用"短语式提取"(英文词/数字、引号短语、≥3字中文段),
+      // 不再用 tokenize() 的滑动二元组——二元组碎片会污染检索(命中海量无关记忆)并在面板显示为乱码。
+      const rawKeywords = verdict.keywords && verdict.keywords.length > 0 ? verdict.keywords : extractQueryEntities(query)
       const keywords = meaningfulKeywords(rawKeywords)
       const droppedKw = rawKeywords.length - keywords.length
       if (droppedKw > 0) debugLog('kw filter: dropped ' + droppedKw + ' fragment keyword(s) of ' + rawKeywords.length)
@@ -1754,9 +1768,20 @@ export const MemoryDbService = {
       const out = []
       for (const m of s.matchAll(/[A-Za-z][A-Za-z0-9_-]{1,}/g)) out.push(m[0])
       for (const m of s.matchAll(/[0-9][0-9\.\-]{1,}/g)) out.push(m[0])
-      // 中文:取引号/书名号内的短语,以及连续 >=3 字的段(切片为 3-gram 短语而非 2-gram 碎片)
-      for (const m of s.matchAll(/[「"『]([^」"』]{2,12})[」"』]/g)) out.push(m[1])
-      for (const m of s.matchAll(/[\u4e00-\u9fff]{3,8}/g)) out.push(m[0])
+      // 中文:取引号/书名号内的短语(含中文弯引号 “”)
+      for (const m of s.matchAll(/[「“『"]([^」"』”]{2,12})[」"』”]/g)) out.push(m[1])
+      // v0.6.11:中文连续段先按高频虚词(的/了/是/我/们/在/有/一/个/什么…)切分,
+      // 再取剩余 ≥3 字的段(长段按 8 字截断)——从源头避免产生二字二元组碎片。
+      const SPLIT = /[的了是我你他她它们就都也很在一有什么个吗呢吧啊呀哦这那着]/
+      for (const run of s.matchAll(/[\u4e00-\u9fff]+/g)) {
+        for (const seg of run[0].split(SPLIT)) {
+          if (seg.length < 3) continue
+          for (let i = 0; i < seg.length; i += 8) {
+            const piece = seg.slice(i, i + 8)
+            if (piece.length >= 3) out.push(piece)
+          }
+        }
+      }
       return [...new Set(out)].slice(0, 8)
     }
 
@@ -2042,7 +2067,12 @@ export const MemoryDbService = {
       const purpose = obj.purpose === 'chat' ? 'chat' : 'task'
       let keywords = []
       if (Array.isArray(obj.keywords)) {
-        keywords = obj.keywords.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim().slice(0, 40)).slice(0, 10)
+        const basic = obj.keywords.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim().slice(0, 40)).slice(0, 10)
+        // v0.6.11:模型返回的关键词在解析层也过一遍碎片清洗——
+        // 面板展示(verdict.keywords)与实际检索用词(buildInjection 里同一列表)由此保持一致
+        keywords = meaningfulKeywords(basic)
+        const dropped = basic.length - keywords.length
+        if (dropped > 0) debugLog('kw parse: dropped ' + dropped + ' fragment(s)')
       }
       if (intent !== 'continue' && keywords.length === 0) return null
       return { intent, task, purpose, keywords }
@@ -2596,7 +2626,9 @@ export const MemoryDbService = {
         const b = await trySubagent()
         if (b) return b
       }
-      return { intent: 'shift', task: 'normal', purpose: 'task', keywords: tokenize(query).slice(0, 10), channel: 'fallback', _input: input, _raw: null }
+      // v0.6.11:兜底关键词同样改用短语式提取,绝不再用滑动二元组
+      // (面板「我看/看到/到新/新版/版本/本有」碎片的根因:分类器通道失败 → 走本分支)
+      return { intent: 'shift', task: 'normal', purpose: 'task', keywords: extractQueryEntities(query), channel: 'fallback', _input: input, _raw: null }
     }
 
     async function buildMemoryContext(agent, query, limit) {
