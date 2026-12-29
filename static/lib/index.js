@@ -2170,30 +2170,61 @@ export const MemoryDbService = {
     }
     function roundBlock(r) { return '用户: ' + r.q + '\n助手: ' + r.a }
     // 分类器累积上下文:落盘保存,重启/压缩后前缀仍逐字节一致 → 继续命中 provider 缓存
-    async function loadClassifyCtx(wpath) {
+    // v0.6.13:按会话隔离。此前 ctx 只按工作区(wpath)存取、文件里也没有会话身份,
+    // 于是新会话的判定会读到上一个会话累积的"最近对话"(会话 A 的内容串进会话 B 的
+    // 分类器输入);若新会话轮数更多,还会把 B 的轮次追加到 A 的文本后面(混合污染)。
+    // 现在:文件按 sessionId 分桶 {version:2, sessions:{sid:{text,count,windowCount,at}}},
+    // 内存里同样按 sid 建 Map;旧格式(无 sessionId)一律视为"当前会话为空"并在下次落盘时安全重写。
+    // 每个工作区最多保留最近 CLASSIFY_CTX_MAX_SESSIONS 个会话的 ctx,超出按 at 淘汰最旧的。
+    const CLASSIFY_CTX_MAX_SESSIONS = 8
+    function classifySessionId(agent) {
+      try {
+        const h = agent && agent.session && agent.session.header
+        return h && typeof h.id === 'string' && h.id ? h.id : ''
+      } catch (e) { return '' }
+    }
+    // 淘汰最旧会话的 ctx(按 at 升序删,直到不超过上限)
+    function enforceClassifyCtxCap(map) {
+      if (map.size <= CLASSIFY_CTX_MAX_SESSIONS) return
+      const keys = Array.from(map.keys()).sort((a, b) => (map.get(a).at || 0) - (map.get(b).at || 0))
+      while (map.size > CLASSIFY_CTX_MAX_SESSIONS && keys.length > 0) map.delete(keys.shift())
+    }
+    async function loadClassifyCtxMap(wpath) {
       const state = ensureState(wpath)
-      if (state.classifyCtx) return state.classifyCtx
-      let ctx = { text: '', count: 0, windowCount: 0 }
+      if (state.classifyCtxMap) return state.classifyCtxMap
+      const map = new Map()
       try {
         if (fs) {
           const p = await fs.resolve(joinPath(wpath, CLASSIFY_CTX_REL))
           const info = await fs.stat(p)
           if (info) {
             const parsed = JSON.parse(await fs.readText(p))
-            if (parsed && typeof parsed.text === 'string') {
-              ctx = { text: parsed.text, count: Number(parsed.count) || 0, windowCount: Number(parsed.windowCount) || 0 }
+            // 只认 v2(带 sessions 分桶);旧格式 {text,count,windowCount} 没有会话身份,
+            // 绝不能被任何会话当作自己的上下文 → 整体忽略,下次落盘时按 v2 重写
+            if (parsed && parsed.version === 2 && parsed.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions)) {
+              for (const sid of Object.keys(parsed.sessions)) {
+                const c = parsed.sessions[sid]
+                if (c && typeof c.text === 'string') {
+                  map.set(sid, { text: c.text, count: Number(c.count) || 0, windowCount: Number(c.windowCount) || 0, at: Number(c.at) || 0 })
+                }
+              }
             }
           }
         }
       } catch (e) { /* 首次或损坏时从空开始 */ }
-      state.classifyCtx = ctx
-      return ctx
+      enforceClassifyCtxCap(map)
+      state.classifyCtxMap = map
+      return map
     }
     function queueSaveClassifyCtx(wpath) {
       const state = ensureState(wpath)
-      const ctx = state.classifyCtx
-      if (!ctx) return
-      const snapshot = redactSecrets(JSON.stringify({ text: ctx.text, count: ctx.count, windowCount: ctx.windowCount || 0, at: Date.now() }))
+      const map = state.classifyCtxMap
+      if (!map) return
+      const sessions = Object.create(null)
+      for (const [sid, c] of map) {
+        sessions[sid] = { text: c.text, count: c.count, windowCount: c.windowCount || 0, at: c.at || Date.now() }
+      }
+      const snapshot = redactSecrets(JSON.stringify({ version: 2, sessions }))
       if (state.classifyCtxSaved === snapshot) return
       state.classifyCtxChain = (state.classifyCtxChain || Promise.resolve()).then(async () => {
         if (!fs) return
@@ -2214,8 +2245,18 @@ export const MemoryDbService = {
     }
     // 返回分类器的"历史部分"文本:从固定起点累积,新轮次追加到末尾(前缀逐字节稳定)
     // 滚动条件(任一满足):① 累积满 150 轮 ② 字符超窗口自适应上限;滚动后保留最近 4 轮(+ 当前问题)
+    // v0.6.13:ctx 按会话隔离 —— 每个会话只读/写/滚动自己的分桶;拿不到会话 id 时
+    // 返回空历史(绝不借用别的会话),保证"新会话首问历史为空"。
     async function classifyHistoryText(agent, wpath, k) {
-      const ctx = await loadClassifyCtx(wpath)
+      const sid = classifySessionId(agent)
+      const map = await loadClassifyCtxMap(wpath)
+      let ctx = sid ? map.get(sid) : undefined
+      if (!ctx) {
+        // 新会话(或拿不到会话 id 的异常会话):从空开始。
+        // 有 sid → 建自己的分桶并纳入上限淘汰;无 sid → 一次性空 ctx,不落盘、绝不与别的会话共享。
+        ctx = { text: '', count: 0, windowCount: 0, at: Date.now() }
+        if (sid) { map.set(sid, ctx); enforceClassifyCtxCap(map) }
+      }
       const rounds = completedRounds(agent)
       if (rounds.length > ctx.count) {
         const cap = await classifyInputCap(agent)
@@ -2223,6 +2264,7 @@ export const MemoryDbService = {
         for (const r of fresh) ctx.text += (ctx.text ? '\n' : '') + roundBlock(r)
         ctx.count = rounds.length
         ctx.windowCount = (ctx.windowCount || 0) + fresh.length
+        ctx.at = Date.now()
         if (ctx.windowCount >= CLASSIFIER_ROLL_AFTER_ROUNDS || ctx.text.length > cap) {
           const why = ctx.windowCount >= CLASSIFIER_ROLL_AFTER_ROUNDS ? ('rounds>=' + CLASSIFIER_ROLL_AFTER_ROUNDS) : ('chars>' + cap)
           const keep = rounds.slice(-CLASSIFIER_KEEP_ROUNDS)
@@ -2231,7 +2273,7 @@ export const MemoryDbService = {
           ctx.windowCount = keep.length
           debugLog('classify ctx rolled (' + why + '): keep last ' + keep.length + ' rounds (' + ctx.text.length + ' chars)')
         }
-        queueSaveClassifyCtx(wpath)
+        if (sid) queueSaveClassifyCtx(wpath)
       }
       return ctx.text
     }
